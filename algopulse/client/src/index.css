@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+@layer base {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.5);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.45);
+  }
+}
+
+.cm-active-exec-line {
+  background-color: rgba(34, 211, 238, 0.16) !important;
+  border-left: 3px solid #22d3ee !important;
+}
+
+.cm-suspect-bug-line {
+  background-color: rgba(251, 113, 133, 0.16) !important;
+  border-left: 3px solid #fb7185 !important;
+}
