@@ -3,27 +3,28 @@
 
 import ast
 import copy
-import io
 import json
+import math
 import sys
 import time
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from problems import PROBLEMS
+from program_runtime import (
+    AVAILABLE_IMPORTS, ProgramRuntime, StandardInputRequired, WorkspaceRestriction, parse_run_input,
+)
 
 
-MAX_STEPS = 250
-
-BLOCKED_MODULES: Set[str] = {
-    "os", "sys", "subprocess", "socket", "shutil", "pathlib",
-    "ctypes", "importlib", "urllib", "http", "ftplib", "multiprocessing",
-    "threading", "signal", "resource", "pty", "fcntl", "pickle",
-}
+MAX_TRACE_STEPS = 250
+SCRIPT_DENSE_STEPS = 170
+MAX_EXECUTION_STEPS = 120000
+MAX_SCRIPT_EXECUTION_STEPS = 10_000_000
+MAX_ORACLE_OUTPUT = 48000
 
 BLOCKED_CALLS: Set[str] = {
-    "open", "eval", "exec", "__import__", "compile", "input",
-    "breakpoint", "exit", "quit", "globals", "locals", "vars",
+    "eval", "exec", "__import__", "compile", "breakpoint", "quit",
+    "globals", "locals", "vars",
 }
 
 
@@ -32,7 +33,7 @@ class SecurityViolation(Exception):
 
 
 class StepLimitExceeded(Exception):
-    """Raised when traced execution exceeds MAX_STEPS."""
+    """Raised when the execution budget is exhausted."""
 
 
 class ListNode:
@@ -105,7 +106,7 @@ def build_binary_tree(values: List[Optional[Any]]) -> Optional[TreeNode]:
     return root
 
 
-def validate_code_safety(code: str) -> None:
+def validate_code_safety(code: str) -> ast.Module:
     """Parse AST and reject dangerous imports, calls, or dunder escapes."""
     try:
         tree = ast.parse(code)
@@ -115,20 +116,18 @@ def validate_code_safety(code: str) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = alias.name.split(".")[0]
-                if root_mod in BLOCKED_MODULES:
-                    raise SecurityViolation(f"禁止导入受限模块: {root_mod}")
+                if alias.name not in AVAILABLE_IMPORTS:
+                    raise SecurityViolation(f"当前运行环境不支持导入 {alias.name}")
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                root_mod = node.module.split(".")[0]
-                if root_mod in BLOCKED_MODULES:
-                    raise SecurityViolation(f"禁止从受限模块导入: {root_mod}")
+            if node.level or node.module not in AVAILABLE_IMPORTS:
+                raise SecurityViolation(f"当前运行环境不支持从 {node.module or '相对路径'} 导入")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALLS:
                 raise SecurityViolation(f"禁止调用危险内置函数: {node.func.id}")
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr.endswith("__"):
                 raise SecurityViolation(f"禁止访问内部魔术属性: {node.attr}")
+    return tree
 
 
 def serialize_linked_nodes(nodes_pool: List[ListNode]) -> List[Dict[str, Any]]:
@@ -193,12 +192,14 @@ def safe_serialize_value(val: Any, depth: int = 0) -> Any:
     """Safely convert Python runtime values into JSON-serializable structures."""
     if depth > 4:
         return repr(val)[:60]
+    if isinstance(val, float) and not math.isfinite(val):
+        return repr(val)
     if val is None or isinstance(val, (bool, int, float)):
         return val
     if isinstance(val, str):
         return val[:120]
     if isinstance(val, (list, tuple)):
-        return [safe_serialize_value(x, depth + 1) for x in list(val)[:40]]
+        return [safe_serialize_value(x, depth + 1) for x in val[:40]]
     if isinstance(val, dict):
         out: Dict[str, Any] = {}
         for k, v in list(val.items())[:25]:
@@ -209,6 +210,17 @@ def safe_serialize_value(val: Any, depth: int = 0) -> Any:
     if isinstance(val, TreeNode):
         return {"__type__": "TreeNode", "val": val.val, "id": id(val)}
     return repr(val)[:80]
+
+
+def script_state(scope: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep snapshots of mutable data that survive calls in a top-level program."""
+    entries = []
+    for name, value in scope.items():
+        if not name.startswith("_") and not name.isupper() and type(value) in (list, dict):
+            entries.append((name, safe_serialize_value(value)))
+            if len(entries) == 6:
+                break
+    return dict(entries)
 
 
 def format_arg_summary(args_dict: Dict[str, Any]) -> str:
@@ -245,14 +257,14 @@ def build_step_explanation(
     if stripped.startswith("while "):
         return f"第 {line_no} 行：检查循环条件 `{stripped}`"
     if stripped.startswith("for "):
-        return f"第 {line_no} 行：进入迭代步 `{stripped}`"
+        return f"第 {line_no} 行：检查是否继续迭代 `{stripped}`"
     if stripped.startswith("if ") or stripped.startswith("elif "):
         return f"第 {line_no} 行：判断分支 `{stripped}`"
     if stripped.startswith("return "):
         return f"第 {line_no} 行：准备返回 `{stripped}`"
     if "=" in stripped and not stripped.startswith("#"):
-        return f"第 {line_no} 行：执行状态更新 `{stripped}`"
-    return f"第 {line_no} 行：执行 `{stripped}`"
+        return f"第 {line_no} 行：即将更新变量 `{stripped}`"
+    return f"第 {line_no} 行：即将执行 `{stripped}`"
 
 
 def prepare_problem_args(problem: Dict[str, Any], raw_input: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -279,13 +291,20 @@ def prepare_problem_args(problem: Dict[str, Any], raw_input: Dict[str, Any]) -> 
     return kwargs, meta
 
 
-def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def trace_execution(
+    code: str,
+    problem_id: str,
+    custom_input: Any = None,
+    *,
+    workspace: Optional[Dict[str, Any]] = None,
+    collect_steps: bool = True,
+) -> Dict[str, Any]:
     """Execute user code under sys.settrace and return step-by-step trace."""
     t0 = time.perf_counter()
-    if problem_id not in PROBLEMS:
+    if workspace is None and problem_id not in PROBLEMS:
         return {"ok": False, "error": f"未知题目 ID: {problem_id}", "steps": []}
 
-    problem = PROBLEMS[problem_id]
+    problem = workspace if workspace is not None else PROBLEMS[problem_id]
     raw_input = custom_input if custom_input is not None else problem["default_input"]
 
     try:
@@ -308,6 +327,15 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
+    try:
+        config = parse_run_input(raw_input)
+    except ValueError as exc:
+        return {"ok": False, "error_type": "INPUT_ERROR", "error": str(exc), "steps": []}
+    if workspace is None and (config.mode != "function" or not isinstance(config.args, dict)
+                              or (isinstance(raw_input, dict) and "$run" in raw_input)):
+        return {"ok": False, "error_type": "INPUT_ERROR", "error": "程序运行配置仅用于自定义程序。", "steps": []}
+
+    runtime = ProgramRuntime(config)
     source_lines = code.splitlines()
     safe_builtins = {
         "len": len, "range": range, "min": min, "max": max, "abs": abs,
@@ -315,62 +343,84 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
         "list": list, "dict": dict, "set": set, "tuple": tuple, "int": int,
         "float": float, "str": str, "bool": bool, "print": print,
         "isinstance": isinstance, "None": None, "True": True, "False": False,
+        "any": any, "all": all, "round": round, "pow": pow, "reversed": reversed,
+        "map": map, "filter": filter, "chr": chr, "ord": ord, "divmod": divmod,
+        "ValueError": ValueError, "TypeError": TypeError, "KeyError": KeyError,
+        "IndexError": IndexError, "ZeroDivisionError": ZeroDivisionError, "Exception": Exception,
         "ListNode": ListNode, "TreeNode": TreeNode,
+        **runtime.extra_builtins(),
     }
-    env: Dict[str, Any] = {"__builtins__": safe_builtins}
+    script_mode = config.mode == "script"
+    sample_script = script_mode and problem["visualizer"] == "variables"
+    step_limit = MAX_SCRIPT_EXECUTION_STEPS if script_mode else MAX_EXECUTION_STEPS
+    env: Dict[str, Any] = {"__builtins__": safe_builtins, "__name__": "__main__" if script_mode else "algopulse_user"}
+    func_name = problem.get("function_name")
+    if isinstance(config.args, list):
+        args, kwargs = copy.deepcopy(config.args), {}
+        meta = {"list_nodes": [], "tree_root": None}
+    else:
+        args = []
+        kwargs, meta = prepare_problem_args(problem, config.args)
 
-    try:
-        compiled = compile(code, "<user_code>", "exec")
-        exec(compiled, env)
-    except Exception as exc:
-        return {
-            "ok": False,
-            "error_type": "RUNTIME_ERROR",
-            "error": f"{type(exc).__name__}: {exc}",
-            "steps": [],
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
-        }
-
-    func_name = problem["function_name"]
-    if func_name not in env or not callable(env[func_name]):
-        return {
-            "ok": False,
-            "error_type": "MISSING_FUNCTION",
-            "error": f"未找到入口函数 `{func_name}`，请保留函数签名。",
-            "steps": [],
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
-        }
-
-    kwargs, meta = prepare_problem_args(problem, raw_input)
     steps: List[Dict[str, Any]] = []
     recursion_nodes: List[Dict[str, Any]] = []
     frame_node_map: Dict[int, str] = {}
     call_stack_names: List[str] = []
-    stdout_buf = io.StringIO()
     infinite_loop = False
     runtime_error: Optional[str] = None
     error_line: Optional[int] = None
+    last_exception: Optional[BaseException] = None
+    last_exception_line: Optional[int] = None
     return_value: Any = None
+    step_count = 0
+    trace_event_count = 0
+    error_type = None
+    input_request = None
+    last_line = None
+    execution_limit_hit = False
+    last_saved_line_count = 0
+    last_saved_output = 0
+    last_saved_event = 0
+    called_functions = set()
 
     def tracer(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal infinite_loop, runtime_error, error_line
+        nonlocal last_exception, last_exception_line, step_count, trace_event_count, last_line, execution_limit_hit
+        nonlocal last_saved_line_count, last_saved_output, last_saved_event
 
         if frame.f_code.co_filename != "<user_code>":
+            return None
+        last_line = frame.f_lineno
+        if step_count >= step_limit:
+            execution_limit_hit = True
+            raise StepLimitExceeded(f"已到单次执行的 {step_limit:,} 步上限")
+        step_count += 1
+        if script_mode and event == "call" and not frame.f_code.co_name.startswith("<"):
+            called_functions.add(frame.f_code.co_name)
+        if event == "exception":
+            _, traced_exception, _ = arg
+            if traced_exception is not last_exception:
+                last_exception = traced_exception
+                last_exception_line = last_line
+        if not script_mode and frame.f_code.co_name == "<module>":
             return tracer
-        if frame.f_code.co_name == "<module>":
+        trace_event_count += 1
+        capacity = MAX_TRACE_STEPS - int(sample_script)
+        if not collect_steps or len(steps) >= capacity:
             return tracer
+        if sample_script and len(steps) >= SCRIPT_DENSE_STEPS:
+            new_input = runtime.lines_read != last_saved_line_count
+            output_checkpoint = (runtime.stdout.revision != last_saved_output
+                                 and trace_event_count - last_saved_event >= 14)
+            if not (new_input or output_checkpoint or event == "exception"):
+                return tracer
 
-        if len(steps) >= MAX_STEPS:
-            infinite_loop = True
-            raise StepLimitExceeded("超过最大执行步数限制 (250步)，疑似死循环或递归过深")
-
-        line_no = frame.f_lineno
+        line_no = last_line
         src_line = source_lines[line_no - 1] if 1 <= line_no <= len(source_lines) else ""
         func = frame.f_code.co_name
 
         # Maintain recursion node tree
         fid = id(frame)
-        if event == "call":
+        if event == "call" and (not sample_script or len(steps) < SCRIPT_DENSE_STEPS):
             parent_fid = id(frame.f_back) if frame.f_back else None
             parent_nid = frame_node_map.get(parent_fid) if parent_fid else None
             nid = f"r{len(recursion_nodes)}"
@@ -386,7 +436,7 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
                 "status": "running",
             })
             call_stack_names.append(f"{func}({arg_summary})")
-        elif event == "return":
+        elif event == "return" and (not sample_script or len(steps) < SCRIPT_DENSE_STEPS):
             nid = frame_node_map.get(fid)
             if nid:
                 for rn in recursion_nodes:
@@ -396,10 +446,6 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
                         break
             if call_stack_names:
                 call_stack_names.pop()
-        elif event == "exception":
-            exc_type, exc_val, _ = arg
-            runtime_error = f"{exc_type.__name__}: {exc_val}"
-            error_line = line_no
 
         # Serialize locals cleanly
         serialized_locals: Dict[str, Any] = {}
@@ -449,43 +495,120 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
         if problem["visualizer"] == "binary_tree" and meta["tree_root"] is not None:
             tree_snapshot = serialize_binary_tree(meta["tree_root"], active_tree_node)
 
+        sample_fields = {}
+        actual_stack = list(call_stack_names)
+        if sample_script:
+            actual_stack = []
+            active_frame = frame
+            while active_frame and active_frame.f_code.co_filename == "<user_code>" and len(actual_stack) < 12:
+                actual_stack.append(active_frame.f_code.co_name)
+                active_frame = active_frame.f_back
+            actual_stack.reverse()
+            sample_fields = {
+                "state": script_state(frame.f_globals),
+                "input_count": runtime.lines_read,
+            }
+            if runtime.lines_read != last_saved_line_count:
+                sample_fields["last_input"] = runtime.last_input[:120]
+        last_saved_line_count = runtime.lines_read
+        last_saved_output = runtime.stdout.revision
+        last_saved_event = trace_event_count
         steps.append({
+            **sample_fields,
             "step": len(steps),
             "line": line_no,
             "event": event,
             "func": func,
+            "frame_id": frame_node_map.get(fid),
             "locals": serialized_locals,
-            "call_stack": list(call_stack_names),
+            "call_stack": actual_stack,
             "linked_list": linked_graph,
             "binary_tree": tree_snapshot,
             "recursion_tree": copy.deepcopy(recursion_nodes) if problem["visualizer"] == "recursion_tree" else None,
-            "stdout": stdout_buf.getvalue(),
+            "stdout": runtime.stdout.transcript()[-2400:] if not runtime.stdout.closed else "",
             "explanation": build_step_explanation(event, line_no, src_line, frame.f_locals, arg if event == "return" else None),
         })
         return tracer
 
+    raw_ret = None
+    entry_step = None
     try:
-        with redirect_stdout(stdout_buf):
+        compiled = compile(code, "<user_code>", "exec")
+        with redirect_stdout(runtime.stdout), redirect_stderr(runtime.stderr):
             sys.settrace(tracer)
-            raw_ret = env[func_name](**kwargs)
-            sys.settrace(None)
-        if problem["visualizer"] == "linked_list":
-            return_value = linked_list_to_list(raw_ret)
-        else:
-            return_value = safe_serialize_value(raw_ret)
+            try:
+                exec(compiled, env)
+                if not script_mode:
+                    function = env.get(func_name)
+                    if not callable(function):
+                        error_type = "MISSING_FUNCTION"
+                        runtime_error = f"未找到入口函数 {func_name}，请保留函数签名。"
+                    else:
+                        entry_step = len(steps)
+                        raw_ret = function(*args, **kwargs)
+            finally:
+                sys.settrace(None)
     except StepLimitExceeded as exc:
-        sys.settrace(None)
         infinite_loop = True
         runtime_error = str(exc)
-        error_line = steps[-1]["line"] if steps else None
+        error_line = last_line
+    except StandardInputRequired as exc:
+        error_type = "INPUT_REQUIRED"
+        input_request = {"prompt": exc.prompt}
+        runtime_error = f"程序正在等待输入：{exc.prompt}" if exc.prompt else "程序正在等待下一行标准输入。"
+        error_line = last_exception_line if exc is last_exception else last_line
+    except WorkspaceRestriction as exc:
+        error_type = "SECURITY_VIOLATION"
+        runtime_error = str(exc)
+        error_line = last_exception_line
+    except SystemExit as exc:
+        if not script_mode or exc.code not in (None, 0):
+            detail = runtime.stderr.getvalue().strip() if not runtime.stderr.closed else ""
+            runtime_error = f"程序提前结束：{exc.code}" + (f"（{detail}）" if detail else "")
+            error_line = last_exception_line
     except Exception as exc:
-        sys.settrace(None)
-        if not runtime_error:
-            runtime_error = f"{type(exc).__name__}: {exc}"
-        if not error_line and steps:
-            error_line = steps[-1]["line"]
-    finally:
-        sys.settrace(None)
+        runtime_error = f"{type(exc).__name__}: {exc}"
+        error_line = last_exception_line if exc is last_exception else last_line
+
+    if execution_limit_hit and not infinite_loop:
+        infinite_loop = True
+        runtime_error = f"已到单次执行的 {step_limit:,} 步上限"
+        error_line = last_line
+
+    stdout = runtime.stdout.getvalue() if not runtime.stdout.closed else ""
+    display_stdout = runtime.stdout.transcript() if sample_script and collect_steps and not runtime.stdout.closed else stdout
+    if runtime_error is None:
+        try:
+            if problem["visualizer"] == "linked_list":
+                raw_ret = linked_list_to_list(raw_ret, max_nodes=len(config.args["head"]) + 1)
+            if config.capture:
+                captured = {"stdout": stdout, "files": runtime.written}
+                if not script_mode:
+                    captured["return_value"] = raw_ret
+                raw_ret = captured
+            # Compare the complete result, not the abbreviated values displayed in the trace.
+            serialized = json.dumps(raw_ret, allow_nan=False, ensure_ascii=False)
+            if len(serialized) > MAX_ORACLE_OUTPUT:
+                raise ValueError("结果过长，请缩小输入或减少输出。")
+            return_value = json.loads(serialized)
+        except (AttributeError, TypeError, ValueError, RecursionError) as exc:
+            runtime_error = "无法比较返回值：" + str(exc)
+
+    truncated = collect_steps and trace_event_count > len(steps)
+    if truncated and sample_script:
+        # Include the result even if the bulk of a long script ran after the dense trace window.
+        final_fields = {
+            "step": len(steps), "line": last_line or 0, "event": "return",
+            "func": "<module>", "locals": {}, "state": script_state(env),
+            "input_count": runtime.lines_read, "call_stack": [],
+            "linked_list": None, "binary_tree": None, "recursion_tree": None,
+            "stdout": display_stdout[-2400:], "explanation": "程序结束，显示最后的输出与数据。",
+        }
+        if runtime_error:
+            final_fields["explanation"] = "本次运行结束，显示停止时的输出与数据。"
+        steps.append(final_fields)
+    elif truncated:
+        steps[-1]["explanation"] += f"。动画仅记录前 {MAX_TRACE_STEPS} 帧，完整结果见诊断。"
 
     return {
         "ok": runtime_error is None,
@@ -494,11 +617,19 @@ def trace_execution(code: str, problem_id: str, custom_input: Optional[Dict[str,
         "input": raw_input,
         "return_value": return_value,
         "steps": steps,
-        "total_steps": len(steps),
+        "entry_step": entry_step if entry_step is not None and entry_step < len(steps) else None,
+        "called_functions": sorted(called_functions),
+        "total_steps": trace_event_count,
+        "trace_truncated": truncated,
         "infinite_loop": infinite_loop,
+        "error_type": error_type or ("RUNTIME_ERROR" if runtime_error else None),
         "error": runtime_error,
         "error_line": error_line,
-        "stdout": stdout_buf.getvalue(),
+        "input_request": input_request,
+        "stdout": stdout,
+        "display_stdout": display_stdout if display_stdout != stdout else None,
+        "stderr": runtime.stderr.getvalue() if not runtime.stderr.closed else "",
+        "files": runtime.written,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
 

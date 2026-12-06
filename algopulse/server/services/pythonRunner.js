@@ -13,7 +13,9 @@ const TRACER_DIR = path.resolve(__dirname, '../../tracer');
 function runPythonScript(scriptName, payload, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     const scriptPath = path.join(TRACER_DIR, scriptName);
-    const child = spawn('python3', [scriptPath], {
+    const python = process.env.ALGOPULSE_PYTHON || 'python3';
+    const child = spawn(python, [scriptPath], {
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
       cwd: TRACER_DIR,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -30,12 +32,14 @@ function runPythonScript(scriptName, payload, timeoutMs = 5000) {
       }
     }, timeoutMs);
 
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
+      stdout += chunk;
     });
 
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
+      stderr += chunk;
     });
 
     child.on('error', (err) => {
@@ -63,8 +67,10 @@ function runPythonScript(scriptName, payload, timeoutMs = 5000) {
       }
     });
 
-    child.stdin.write(JSON.stringify(payload || {}));
-    child.stdin.end();
+    child.stdin.on('error', () => {
+      // The close/error handler reports early child exits, including spawn failures.
+    });
+    child.stdin.end(JSON.stringify(payload || {}));
   });
 }
 

@@ -17,6 +17,8 @@ PROBLEMS: Dict[str, Dict[str, Any]] = {
             "请在 nums 中搜索 target，如果存在则返回它的下标，否则返回 -1。"
         ),
         "function_name": "binary_search",
+        "ordered_args": ("nums",),
+        "result_policy": "matching_index",
         "default_input": {"nums": [1, 3, 5, 7, 9, 11, 13], "target": 13},
         "starter_code": (
             "def binary_search(nums, target):\n"
@@ -57,6 +59,7 @@ PROBLEMS: Dict[str, Dict[str, Any]] = {
             {"input": {"nums": [5], "target": 5}, "expected": 0},
             {"input": {"nums": [2, 4, 6], "target": 6}, "expected": 2},
             {"input": {"nums": [], "target": 3}, "expected": -1},
+            {"input": {"nums": [-5, -1, 2], "target": -1}, "expected": 1},
             {"input": {"nums": [1, 3, 5], "target": 4}, "expected": -1},
         ],
     },
@@ -120,6 +123,8 @@ PROBLEMS: Dict[str, Dict[str, Any]] = {
             "返回它们的下标列表 [i, j]（i < j）；若不存在则返回 []。"
         ),
         "function_name": "two_sum_sorted",
+        "ordered_args": ("nums",),
+        "result_policy": "matching_pair",
         "default_input": {"nums": [2, 5, 7, 11, 15, 19], "target": 18},
         "starter_code": (
             "def two_sum_sorted(nums, target):\n"
@@ -223,6 +228,7 @@ PROBLEMS: Dict[str, Dict[str, Any]] = {
             "每次可以爬 1 或 2 个台阶，计算爬到第 n 阶共有多少种不同的走法（n >= 0，规定 n=0 时为 1 种）。"
         ),
         "function_name": "climb_stairs",
+        "min_args": {"n": 0},
         "default_input": {"n": 4},
         "starter_code": (
             "def climb_stairs(n):\n"

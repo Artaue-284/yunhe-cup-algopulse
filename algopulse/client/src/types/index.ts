@@ -1,4 +1,4 @@
-export type VisualizerType = 'array' | 'linked_list' | 'recursion_tree' | 'binary_tree';
+export type VisualizerType = 'array' | 'linked_list' | 'recursion_tree' | 'binary_tree' | 'variables';
 
 export interface Problem {
   id: string;
@@ -55,6 +55,9 @@ export interface TraceStep {
   binary_tree: BinaryTreeNodeData | null;
   recursion_tree: RecursionNodeData[] | null;
   stdout: string;
+  state?: Record<string, unknown>;
+  input_count?: number;
+  last_input?: string;
   explanation: string;
 }
 
@@ -62,7 +65,7 @@ export interface TraceResult {
   ok: boolean;
   problem_id?: string;
   visualizer?: VisualizerType;
-  input?: Record<string, unknown>;
+  input?: JsonInput;
   return_value?: unknown;
   steps: TraceStep[];
   total_steps?: number;
@@ -70,12 +73,17 @@ export interface TraceResult {
   error?: string | null;
   error_type?: string;
   error_line?: number | null;
+  input_request?: { prompt: string } | null;
   stdout?: string;
+  display_stdout?: string | null;
+  files?: Record<string, string>;
   latency_ms?: number;
 }
 
 export interface TestCaseResult {
-  input: Record<string, unknown>;
+  input: JsonInput;
+  case_id?: string;
+  source?: 'builtin' | 'generated' | 'user' | 'reduced';
   expected: unknown;
   actual: unknown;
   passed: boolean;
@@ -85,12 +93,33 @@ export interface TestCaseResult {
   steps_count?: number;
 }
 
+export interface RootCause {
+  line: number;
+  kind: "reference_check" | "return_check" | "runtime_exception";
+  reason: string;
+  checked_cases?: number;
+  related_lines?: number[];
+  structure?: { line: number; label: string }[];
+  question?: string | null;
+}
+
+export interface TransferChallenge {
+  input: JsonInput;
+  question: string;
+}
+
 export interface CognitiveDiagnosis {
   bug_type: string;
+  advisories?: { line: number; message: string }[];
+  uncalled_functions?: string[];
+  sample_problem_id?: string | null;
   diagnosis_title: string;
   diagnosis_summary: string;
   suspect_line: number | null;
   confidence: number;
+  evidence?: Evidence | null;
+  root_cause?: RootCause | null;
+  execution_influences?: { line: number; step: number; source: string; label: string }[];
   hints: {
     level_1: string;
     level_2: string;
@@ -100,13 +129,18 @@ export interface CognitiveDiagnosis {
 
 export interface DiagnoseResult {
   ok: boolean;
+  structure_id?: string | null;
+  error?: string;
   problem_id?: string;
   passed_count: number;
   total_count: number;
   all_passed?: boolean;
   test_results: TestCaseResult[];
+  notes?: string[];
+  transfer?: TransferChallenge | null;
   minimal_counterexample: TestCaseResult | null;
-  diagnosis: CognitiveDiagnosis;
+  review_case?: TestCaseResult | null;
+  diagnosis?: CognitiveDiagnosis;
   latency_ms?: number;
 }
 
@@ -125,22 +159,23 @@ export interface LlmConfig {
   model: string;
 }
 
-export interface TelemetryState {
-  totalKeystrokes: number;
-  totalTypedChars: number;
-  pasteCount: number;
-  pastedChars: number;
-  runCount: number;
-  debugIterations: number;
-  activeSeconds: number;
+export type JsonInput = Record<string, unknown> | unknown[];
+export interface SubmittedCase {
+  input: JsonInput;
+  expected: unknown;
 }
-
-export interface TelemetryReport {
-  originalityScore: number;
-  status: 'healthy' | 'caution' | 'warning';
-  badgeText: string;
-  pasteRatio: number;
-  stats: TelemetryState;
-  flags: string[];
-  radar: { axis: string; score: number }[];
+export interface Evidence {
+  line: number;
+  source: string;
+  variables: Record<string, unknown>;
+  comparison?: Record<string, unknown>;
+  step?: number;
+}
+export interface Analysis {
+  ok: boolean;
+  error?: string;
+  trace: TraceResult;
+  failure_trace?: TraceResult | null;
+  report: DiagnoseResult;
+  entry_point?: string;
 }

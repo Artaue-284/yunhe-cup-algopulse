@@ -1,345 +1,444 @@
 # -*- coding: utf-8 -*-
-"""AST cognitive bug classifier & minimal counterexample finder for AlgoPulse."""
-
+"""Diagnose Python functions from validated tests and observed execution paths."""
 import ast
+import hashlib
 import json
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from itertools import zip_longest
 
+from execution_influences import execution_influences
+from fault_localization import accepted_edit, tracked_return
+from learning_transfer import select_custom_transfer, select_transfer
 from problems import PROBLEMS
-from py_tracer import (
-    SecurityViolation,
-    linked_list_to_list,
-    prepare_problem_args,
-    trace_execution,
-    validate_code_safety,
+from program_runtime import parse_run_input
+from py_tracer import MAX_TRACE_STEPS, SecurityViolation, trace_execution, validate_code_safety
+from test_cases import (
+    MAX_CASES, accepted_result, case_key, generated_inputs, input_size,
+    parse_user_cases, shrink_inputs, validate_case_input,
 )
 
-
-def _find_line_matching(lines: List[str], predicate: Any) -> Optional[int]:
-    """Return 1-based line number matching predicate."""
-    for idx, line in enumerate(lines, start=1):
-        if predicate(line):
-            return idx
-    return None
+MAX_GENERATED_CASES = 14
+MAX_SHRINK_TRIALS = 12
 
 
-def _run_single_test(code: str, problem: Dict[str, Any], test_case: Dict[str, Any]) -> Dict[str, Any]:
-    """Run one test case using trace_execution (bounded steps & sandboxed)."""
-    res = trace_execution(code, problem["id"], test_case["input"])
-    expected = test_case["expected"]
-    actual = res.get("return_value")
-    passed = bool(res.get("ok")) and (actual == expected)
+def matches_sample(function, problem):
+    return (isinstance(function, ast.FunctionDef) and function.name == problem['function_name']
+            and not function.args.posonlyargs and not function.args.kwonlyargs
+            and not function.args.vararg and not function.args.kwarg
+            and {arg.arg for arg in function.args.args} == set(problem['default_input']))
+
+
+def get_entry(tree, requested):
+    functions = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+    if requested:
+        if requested not in functions:
+            raise ValueError(f"找不到顶层函数 {requested}，请检查入口名。")
+        return requested
+    if len(functions) == 1:
+        return functions[0]
+    if "solve" in functions:
+        return "solve"
+    if functions:
+        raise ValueError("代码里有多个函数，请在输入与用例中填写入口函数名。")
+    raise ValueError("请先用 def 定义一个顶层 Python 函数。")
+
+
+def has_main_guard(tree):
+    for node in tree.body:
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+            continue
+        comparison = node.test
+        if len(comparison.ops) != 1 or not isinstance(comparison.ops[0], ast.Eq):
+            continue
+        operands = (comparison.left, comparison.comparators[0])
+        if (any(isinstance(value, ast.Name) and value.id == "__name__" for value in operands)
+                and any(isinstance(value, ast.Constant) and value.value == "__main__" for value in operands)):
+            return True
+    return False
+
+
+def result_for(case, run, problem):
+    actual = run.get("return_value")
+    passed = bool(run["ok"]) and accepted_result(
+        actual, case["expected"], problem, case["input"], case["source"],
+    )
+    grading = 'user' if case['source'] == 'user' else (problem or {}).get('result_policy', 'exact')
+    identity = case_key([case['input'], case['expected'], grading])
     return {
-        "input": test_case["input"],
-        "expected": expected,
-        "actual": actual,
-        "passed": passed,
-        "error": res.get("error"),
-        "error_line": res.get("error_line"),
-        "infinite_loop": res.get("infinite_loop", False),
-        "steps_count": res.get("total_steps", 0),
+        **case, "case_id": hashlib.sha256(identity.encode()).hexdigest(),
+        "actual": actual, "passed": passed, "error": run.get("error"),
+        "error_line": run.get("error_line"), "infinite_loop": run.get("infinite_loop", False),
+        "steps_count": run.get("total_steps", 0),
     }
 
 
-def _input_complexity_key(inp: Dict[str, Any]) -> Tuple[int, str]:
-    """Sort failing test cases so the smallest/simplest counterexample comes first."""
-    size = 0
-    for v in inp.values():
-        if isinstance(v, list):
-            size += len(v)
-        elif isinstance(v, int):
-            size += abs(v)
-        else:
-            size += 1
-    return (size, json.dumps(inp, ensure_ascii=False))
+def excerpt(value):
+    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    return encoded if len(encoded) <= 115 else encoded[:112] + "…"
 
 
-def _classify_cognitive_bug(
-    code: str,
-    problem: Dict[str, Any],
-    test_results: List[Dict[str, Any]],
-    minimal_counterexample: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Combine AST structural inspection with runtime failure signals."""
+def evidence_at(code, trace, comparison=None):
+    steps = trace.get("steps", [])
     lines = code.splitlines()
-    tree = ast.parse(code)
-    pid = problem["id"]
-
-    # Check if all tests passed
-    if all(t["passed"] for t in test_results):
-        return {
-            "bug_type": "PASSED",
-            "diagnosis_title": "全部用例通过",
-            "diagnosis_summary": "代码已通过所有边界与常规测试，逻辑正确且无越界或死循环风险。",
-            "suspect_line": None,
-            "confidence": 1.0,
-            "hints": {
-                "level_1": "太棒了！你的实现已通过所有测试。可以试着切换不同输入观察动画轨迹。",
-                "level_2": "思考一下：当前解法的时间复杂度和空间复杂度分别是什么？还能否继续优化？",
-                "level_3": "全部测试通过，建议点击右上角「认知雷达图」查看本次编码过程分析。",
-            },
-        }
-
-    # Check runtime error / infinite loop first
-    if minimal_counterexample and minimal_counterexample.get("infinite_loop"):
-        loop_line = _find_line_matching(lines, lambda s: "while " in s or problem["function_name"] in s and "def " not in s)
-        return {
-            "bug_type": "INFINITE_LOOP",
-            "diagnosis_title": "疑似死循环或无限递归",
-            "diagnosis_summary": (
-                f"在最小反例 {minimal_counterexample['input']} 下，程序执行超过 250 步仍未结束，"
-                "通常是循环终止条件未推进或递归缺少终止边界。"
-            ),
-            "suspect_line": minimal_counterexample.get("error_line") or loop_line or 1,
-            "confidence": 0.96,
-            "hints": {
-                "level_1": f"在输入 {minimal_counterexample['input']} 时，程序停不下来了。猜猜哪一个变量没有按预期变化？",
-                "level_2": f"请重点观察第 {minimal_counterexample.get('error_line') or loop_line} 行附近的循环/递归条件，单步播放看看指针或参数是否一直停在原地。",
-                "level_3": "检查是否漏掉了边界终止条件（如 n <= 1 或指针未移动），确保每次迭代都向终止态严格收敛。",
-            },
-        }
-
-    if minimal_counterexample and minimal_counterexample.get("error"):
-        err_msg = str(minimal_counterexample["error"])
-        err_line = minimal_counterexample.get("error_line")
-        if "IndexError" in err_msg:
-            return {
-                "bug_type": "INDEX_OUT_OF_BOUNDS",
-                "diagnosis_title": "数组下标越界（Off-by-One）",
-                "diagnosis_summary": (
-                    f"当输入为 {minimal_counterexample['input']} 时，第 {err_line} 行访问了超出数组长度的索引。"
-                ),
-                "suspect_line": err_line or _find_line_matching(lines, lambda s: "[" in s and "]" in s),
-                "confidence": 0.98,
-                "hints": {
-                    "level_1": f"用最小反例 {minimal_counterexample['input']} 走一遍：当循环变量取到最大值时，索引访问还在数组范围内吗？",
-                    "level_2": f"注意第 {err_line} 行中的索引表达式（例如 j + 1），它的循环上界是否需要少走 1 步？",
-                    "level_3": "将内层循环或访问上界收紧 1 位（例如 range(0, n - i - 1)），即可避免访问到 arr[n]。",
-                },
-            }
-        if "RecursionError" in err_msg or "TypeError" in err_msg or "AttributeError" in err_msg:
-            return {
-                "bug_type": "MISSING_BASE_CASE",
-                "diagnosis_title": "边界判空或递归基线缺失",
-                "diagnosis_summary": (
-                    f"反例 {minimal_counterexample['input']} 触发了 {err_msg}，说明未正确处理极小输入或空节点。"
-                ),
-                "suspect_line": err_line or 2,
-                "confidence": 0.92,
-                "hints": {
-                    "level_1": f"当输入是极小值或空结构 {minimal_counterexample['input']} 时，代码在进入主逻辑前有做边界判断吗？",
-                    "level_2": f"第 {err_line} 行抛出了 `{err_msg}`。检查前面是否漏掉了 `n == 0` 或 `is None` 的返回条件。",
-                    "level_3": "在函数最开头补充对最小边界（如 n <= 1 或 node is None）的直接 return 处理。",
-                },
-            }
-
-    # Problem-specific AST cognitive pattern detectors
-    if pid == "binary_search":
-        for node in ast.walk(tree):
-            if isinstance(node, ast.While) and isinstance(node.test, ast.Compare):
-                if any(isinstance(op, ast.Lt) for op in node.test.ops):
-                    return {
-                        "bug_type": "OFF_BY_ONE",
-                        "diagnosis_title": "二分查找边界遗漏（区间收窄错误）",
-                        "diagnosis_summary": (
-                            f"第 {node.lineno} 行使用了严格小于 `left < right`，"
-                            f"导致当区间只剩 1 个元素（如反例 {minimal_counterexample['input']}）时提前退出循环。"
-                        ),
-                        "suspect_line": node.lineno,
-                        "confidence": 0.95,
-                        "hints": {
-                            "level_1": f"在最小反例 {minimal_counterexample['input']} 中，当 left 和 right 指向同一个元素时，循环还继续吗？",
-                            "level_2": f"看第 {node.lineno} 行的循环条件：既然初始化是闭区间 [0, len(nums)-1]，left == right 时区间还合法吗？",
-                            "level_3": "闭区间写法中，循环条件应允许左右指针重合（while left <= right）。",
-                        },
-                    }
-
-    if pid == "reverse_linked_list":
-        assign_lines: List[Tuple[int, str]] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                src = ast.get_source_segment(code, node) or ""
-                assign_lines.append((node.lineno, src))
-        overwrite_line = None
-        save_line = None
-        for ln, src in assign_lines:
-            if ".next" in src and src.split("=")[0].strip().endswith(".next"):
-                overwrite_line = ln
-            if "curr.next" in src and "=" in src and not src.split("=")[0].strip().endswith(".next"):
-                save_line = ln
-        if overwrite_line is not None and (save_line is None or save_line > overwrite_line):
-            return {
-                "bug_type": "POINTER_LOSS",
-                "diagnosis_title": "链表断链：覆盖指针前未暂存后继节点",
-                "diagnosis_summary": (
-                    f"第 {overwrite_line} 行直接修改了 `curr.next`，但此前未保存原后继节点，"
-                    "导致链表后续节点丢失，无法继续向后遍历。"
-                ),
-                "suspect_line": overwrite_line,
-                "confidence": 0.97,
-                "hints": {
-                    "level_1": f"在反例 {minimal_counterexample['input']} 的第 1 轮循环后，用上方动画观察 curr.next 指向了哪里？",
-                    "level_2": f"第 {overwrite_line} 行把 curr.next 改成了 prev，那原本在后面的节点 `2` 还能通过 curr.next 找到吗？",
-                    "level_3": "在修改 curr.next 之前，先用一个临时变量（如 nxt = curr.next）把原后继节点存起来，最后再让 curr = nxt。",
-                },
-            }
-
-    if pid == "two_sum_sorted":
-        for node in ast.walk(tree):
-            if isinstance(node, ast.If):
-                seg = ast.get_source_segment(code, node) or ""
-                if "<" in seg and "right -=" in seg:
-                    return {
-                        "bug_type": "WRONG_POINTER_DIRECTION",
-                        "diagnosis_title": "双指针收缩方向与单调性相反",
-                        "diagnosis_summary": (
-                            f"第 {node.lineno} 行附近在总和小于 target 时向左移动了 right，"
-                            "因为数组升序，减小 right 只会让两数之和变得更小。"
-                        ),
-                        "suspect_line": node.lineno,
-                        "confidence": 0.93,
-                        "hints": {
-                            "level_1": f"输入 {minimal_counterexample['input']} 是升序排列的。当前两数之和太小时，我们应该让和变大还是变小？",
-                            "level_2": f"观察第 {node.lineno} 行附近的分支：在升序数组中，移动 left 和移动 right 分别会让总和如何变化？",
-                            "level_3": "当 total < target 时应向右移动 left（left += 1）以增大总和；当 total > target 时才向左移动 right。",
-                        },
-                    }
-
-    if pid == "climb_stairs":
-        return {
-            "bug_type": "MISSING_BASE_CASE",
-            "diagnosis_title": "递归基线条件覆盖不全",
-            "diagnosis_summary": (
-                f"输入反例 {minimal_counterexample['input']} 未命中终止条件，"
-                "导致函数继续向下递归到负数并引发异常或错误结果。"
-            ),
-            "suspect_line": _find_line_matching(lines, lambda s: "if " in s) or 2,
-            "confidence": 0.90,
-            "hints": {
-                "level_1": f"在递归树视图中看看输入 {minimal_counterexample['input']} 时，n 变成了什么值？",
-                "level_2": "当 n=2 调用 climb_stairs(2-2) 时，会传入 n=0。你的 if 条件拦住 n=0 了吗？",
-                "level_3": "将终止条件设为 `if n <= 1: return 1`，即可同时覆盖 n=0 与 n=1。",
-            },
-        }
-
-    if pid == "max_depth_tree":
-        return {
-            "bug_type": "WRONG_RETURN_LOGIC",
-            "diagnosis_title": "分治合并遗漏当前节点深度 (+1)",
-            "diagnosis_summary": (
-                f"在反例 {minimal_counterexample['input']} 中，子树深度合并时未计入当前根节点自身这一层。"
-            ),
-            "suspect_line": _find_line_matching(lines, lambda s: "return " in s and "max(" in s) or len(lines),
-            "confidence": 0.91,
-            "hints": {
-                "level_1": f"用单节点反例 {minimal_counterexample['input']} 走一遍：左右子树深度都是 0，那整棵树的深度应该是多少？",
-                "level_2": "请看最后一行的 return 语句：取完左右子树最大深度后，当前这一层本身算不算 1 层深度？",
-                "level_3": "在合并返回值时加上当前层高度：`return max(left_d, right_d) + 1`。",
-            },
-        }
-
-    # Generic fallback
-    ret_line = _find_line_matching(lines, lambda s: "return " in s) or 1
+    conditional = {
+        node.lineno: node.test for node in ast.walk(ast.parse(code))
+        if isinstance(node, (ast.If, ast.While, ast.IfExp))
+    }
+    branch_steps = [step for step in steps if step["event"] == "line"]
+    other_steps = [step for step in (comparison or {}).get("steps", []) if step["event"] == "line"]
+    point = None
+    compared = None
+    if trace.get("error_line"):
+        point = next((s for s in reversed(steps) if s["line"] == trace["error_line"]), None)
+    else:
+        for i in range(1, min(len(branch_steps), len(other_steps))):
+            previous, other = branch_steps[i - 1], other_steps[i - 1]
+            if previous["line"] != other["line"]:
+                break
+            if branch_steps[i]["line"] != other_steps[i]["line"]:
+                if previous["line"] in conditional:
+                    point, compared = previous, other
+                break
+        if point is None:
+            point = next((s for s in reversed(branch_steps) if s["line"] in conditional), None)
+        if point is None:
+            point = next((s for s in reversed(steps) if s["event"] == "return"), None)
+    if not point:
+        return None
+    line = point["line"]
+    source = lines[line - 1].strip()[:180] if 1 <= line <= len(lines) else ""
+    names = {node.id for node in ast.walk(conditional[line]) if isinstance(node, ast.Name)} if line in conditional else set()
+    variables = point["locals"]
+    selected = {key: value for key, value in variables.items() if key in names}
+    selected = dict(list((selected or variables).items())[:4])
+    changed = ({key: compared["locals"][key] for key in selected if key in compared["locals"]
+                and selected[key] != compared["locals"][key]} if compared else {})
     return {
-        "bug_type": "WRONG_RETURN_LOGIC",
-        "diagnosis_title": "逻辑输出与预期不符",
-        "diagnosis_summary": (
-            f"在最小反例 {minimal_counterexample['input']} 下，期望输出 "
-            f"{minimal_counterexample['expected']}，实际输出 {minimal_counterexample['actual']}。"
-        ),
-        "suspect_line": ret_line,
-        "confidence": 0.80,
+        "line": line, "step": point["step"], "source": source, "variables": selected,
+        "comparison": changed,
+    }
+
+
+def diagnose_from_evidence(code, trace, tests, failure, comparison, cause=None, tree=None):
+    options = trace.get('input')
+    options = (options.get('$run') or {}) if isinstance(options, dict) else {}
+    script = options.get('mode') == 'script'
+    entries = [node.name for node in (tree.body if tree else [])
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    idle_functions = entries if (script and entries and trace['ok'] and
+                                 not any(name in trace.get('called_functions', ()) for name in entries) and
+                                 not (trace.get('stdout') or trace.get('stderr') or trace.get('files'))) else []
+    samples = [problem['id'] for problem in PROBLEMS.values()
+               if idle_functions and any(matches_sample(node, problem) for node in tree.body)]
+    advisories = []
+    if tree:
+        placeholders = sorted((node for node in ast.walk(tree) if isinstance(node, ast.Expr)
+                               and isinstance(node.value, ast.Name)), key=lambda node: node.lineno)
+        for node in placeholders[:3]:
+            name = node.value.id
+            advisories.append({"line": node.lineno, "message": f"{name} 是单独的变量名，取到的值没有被使用。检查这行是否还没写完。"})
+    if not trace["ok"]:
+        limit = trace.get("infinite_loop")
+        error_type = trace.get("error_type", "RUNTIME_ERROR")
+        title = "执行达到步数上限" if limit else "执行遇到问题"
+        summary = trace.get("error") or "本次运行被中止。"
+        kind = "STEP_LIMIT" if limit else error_type
+        if cause is None and trace.get("error_line") and error_type == "RUNTIME_ERROR" and not limit:
+            cause = {
+                "line": trace["error_line"], "kind": "runtime_exception",
+                "reason": "程序在这行触发了异常。可以结合该行的输入和变量继续追查。",
+            }
+        if error_type == "SYNTAX_ERROR":
+            title = "Python 语法有误"
+        elif error_type == "INPUT_REQUIRED":
+            title = "等待标准输入"
+        evidence = evidence_at(code, trace) if trace.get("steps") else None
+        if error_type == "INPUT_REQUIRED":
+            first = "在「输入与用例」填写程序要读取的内容，再运行。每次 input() 读取一行。"
+        else:
+            first = (f"回放第 {evidence['line']} 行，检查当时的参数和变量。"
+                     if evidence else "先处理上面的错误，再运行一次。")
+    elif failure:
+        title = "返回值与用例不符"
+        summary = f"下方失败用例的期望是 {excerpt(failure['expected'])}，实际得到 {excerpt(failure['actual'])}。"
+        runtime_input = trace.get('input')
+        if isinstance(runtime_input, dict) and (runtime_input.get('$run') or {}).get('mode') == 'script':
+            title = '脚本输出与用例不符'
+            expected, actual = failure['expected'], failure['actual']
+            if isinstance(expected, dict) and isinstance(actual, dict):
+                wanted, written = expected.get('stdout'), actual.get('stdout')
+                if isinstance(wanted, str) and isinstance(written, str) and wanted != written:
+                    mismatch = next(((index, a, b) for index, (a, b) in enumerate(zip_longest(
+                        wanted.splitlines(keepends=True), written.splitlines(keepends=True)), 1) if a != b), None)
+                    if mismatch:
+                        index, a, b = mismatch
+                        summary = f'控制台输出第 {index} 行开始不同。预期 {excerpt(a) if a is not None else "无"}，实际 {excerpt(b) if b is not None else "无"}。'
+                elif isinstance(expected.get('files'), dict) and isinstance(actual.get('files'), dict):
+                    names = sorted(name for name in expected['files'].keys() | actual['files'].keys()
+                                   if expected['files'].get(name) != actual['files'].get(name))
+                    if names:
+                        summary = '生成的文件有差异：' + '、'.join(names[:4])
+        kind = "WRONG_RESULT"
+        evidence = evidence_at(code, trace, comparison)
+        if cause is None:
+            cause = tracked_return(code, trace)
+        first = ("先预测在这组输入下，程序应该在哪一步改变状态。"
+                 if evidence else "先用最小的可复现输入手算一遍期望结果。")
+    else:
+        title = "已通过本次测试" if tests else "已得到返回值"
+        summary = (f"通过 {len(tests)} 条用例，结果覆盖本次给定输入。"
+                   if tests else "当前输入运行成功。添加带期望值的用例即可验证正确性。")
+        kind = "PASSED" if tests else "OBSERVED"
+        evidence = None
+        first = "再试一组边界输入，先写下你预期的返回值。"
+        if not tests and idle_functions:
+            title = '函数没有被调用'
+            summary = '当前按脚本运行，函数体没有执行。请切到函数运行并填参数，或在脚本里调用函数。'
+            first = '你想用什么参数调用这个函数？先让函数体执行一次，再检查里面的语句。'
+        elif not tests and script:
+            title = '脚本已执行（未验证）'
+            summary = '已记录本次脚本运行。添加带期望输出的用例后，可以验证结果。'
+            if not (trace.get('stdout') or trace.get('stderr') or trace.get('files')):
+                summary = '本次没有产生输出或文件。可查看执行轨迹，或加入期望输出的用例。'
+        elif not tests:
+            value = trace.get('return_value')
+            if options.get('capture') and isinstance(value, dict):
+                value = value.get('return_value')
+            title = '函数返回了 None（未验证）' if value is None else '函数已执行（未验证）'
+            summary = ('如果这个函数应该返回计算结果，请检查对应分支是否写了 return。' if value is None
+                       else '下面是本次返回值。添加带期望值的用例后，可以验证结果。')
+    detail = f"第 {evidence['line']} 行执行前，{excerpt(evidence['variables'])}。" if evidence else first
+    if evidence and evidence["comparison"]:
+        detail += f"对照的通过用例在这里是 {excerpt(evidence['comparison'])}。"
+    return {
+        "bug_type": kind, "diagnosis_title": title, "diagnosis_summary": summary,
+        "suspect_line": cause["line"] if cause else trace.get("error_line") or (advisories[0]['line'] if advisories else None),
+        "advisories": advisories,
+        "uncalled_functions": idle_functions,
+        "sample_problem_id": samples[0] if len(samples) == 1 else None,
+        "root_cause": cause,
+        "execution_influences": execution_influences(code, trace) if failure or not trace['ok'] else [],
+        "confidence": 1.0 if kind in ("PASSED", "OBSERVED", "SYNTAX_ERROR") else 0.0,
+        "evidence": evidence,
         "hints": {
-            "level_1": f"先用最小反例 {minimal_counterexample['input']} 单步播放一遍，看看哪一步的状态和你脑中想的不一样？",
-            "level_2": f"对比期望输出 {minimal_counterexample['expected']} 和实际输出 {minimal_counterexample['actual']}，检查第 {ret_line} 行附近的计算或返回逻辑。",
-            "level_3": "对照题目要求，检查循环条件、分支判断与返回值更新是否完整覆盖所有情况。",
+            "level_1": first,
+            "level_2": detail,
+            "level_3": "用回放对照你预期的变量变化，找到第一次偏离的位置。" if evidence else first,
         },
     }
 
 
-def diagnose_submission(code: str, problem_id: str) -> Dict[str, Any]:
-    """Run all tests, extract minimal counterexample, and diagnose cognitive bug."""
-    t0 = time.perf_counter()
-    if problem_id not in PROBLEMS:
-        return {"ok": False, "error": f"未知题目 ID: {problem_id}"}
+def analyze_submission(code, problem_id, input_value=None, user_cases=None, entry_point="", reference_code="", review_input=None,
+                       sample_problem_id=None, previous_transfer_inputs=None):
+    started = time.perf_counter()
+    problem = PROBLEMS.get(problem_id)
+    if problem is None and problem_id != "custom":
+        raise ValueError("没有找到这道题。")
+    if not isinstance(code, str) or len(code) > 18000:
+        raise ValueError("请输入 Python 代码，长度不超过 18,000 字符。")
+    if not isinstance(entry_point, str):
+        raise ValueError("入口函数名须为文本。")
+    if input_value is None:
+        input_value = problem["default_input"] if problem else {}
+    validate_case_input(input_value, problem)
+    if review_input is not None and problem:
+        validate_case_input(review_input, problem)
+    else:
+        review_input = None
+    notes = []
+    structure_id = None
+    tree = None
+    custom_cases = parse_user_cases([] if user_cases is None else user_cases, problem)
+    script_mode = problem is None and parse_run_input(input_value).mode == "script"
+    if not problem and any(
+        (parse_run_input(case["input"]).mode == "script") != script_mode for case in custom_cases
+    ):
+        raise ValueError("运行参数与同批测试用例须使用同一种模式（function 或 script）。")
 
-    problem = PROBLEMS[problem_id]
+    def report(trace, tests, failure=None, failure_trace=None, comparison=None, cause=None, review_case=None, transfer=None):
+        focused_trace = failure_trace or trace
+        diagnostic = diagnose_from_evidence(code, focused_trace, tests, failure, comparison, cause, tree)
+        run_notes = notes.copy()
+        if focused_trace.get("error_type") == "INPUT_REQUIRED" and (not script_mode or failure and failure["source"] == "user"):
+            field = "附加测试用例" if failure and failure["source"] == "user" else "运行参数"
+            mode = parse_run_input(focused_trace["input"]).mode
+            template = '{"$run":{"mode":"' + mode + '","stdin":"输入内容\\n"}}'
+            run_notes.append(f"打开「输入与用例」的「{field}」，在 $run.stdin 填入或追加输入。示例 {template}")
+        if trace.get("trace_truncated") or (failure_trace and failure_trace.get("trace_truncated")):
+            if script_mode:
+                run_notes.append("长脚本的动画保留开头、部分输入输出节点和最后状态。程序输出与测试按实际执行结果显示。")
+            else:
+                run_notes.append(f"动画最多保留前 {MAX_TRACE_STEPS} 帧。测试按执行结束时的结果判定。")
+        passed = sum(t["passed"] for t in tests)
+        return {
+            "ok": True, "problem_id": problem_id, "passed_count": passed,
+            "total_count": len(tests), "all_passed": bool(tests) and passed == len(tests),
+            "test_results": tests, "minimal_counterexample": failure, "diagnosis": diagnostic, "notes": run_notes,
+            "review_case": review_case,
+            "structure_id": structure_id,
+            "transfer": transfer,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
 
     try:
-        validate_code_safety(code)
-    except SyntaxError as exc:
-        return {
-            "ok": False,
-            "passed_count": 0,
-            "total_count": len(problem["test_cases"]),
-            "test_results": [],
-            "minimal_counterexample": None,
-            "diagnosis": {
-                "bug_type": "SYNTAX_ERROR",
-                "diagnosis_title": "Python 语法错误",
-                "diagnosis_summary": f"第 {exc.lineno} 行存在语法问题：{exc.msg}",
-                "suspect_line": exc.lineno or 1,
-                "confidence": 1.0,
-                "hints": {
-                    "level_1": f"请检查第 {exc.lineno} 行是否有拼写、缩进或冒号遗漏。",
-                    "level_2": f"编译器提示：{exc.msg}。",
-                    "level_3": "修复语法错误后即可启动动态轨迹追踪。",
-                },
-            },
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        tree = validate_code_safety(code)
+    except (SyntaxError, SecurityViolation) as exc:
+        trace = {
+            "ok": False, "steps": [],
+            "error_type": "SYNTAX_ERROR" if isinstance(exc, SyntaxError) else "SECURITY_VIOLATION",
+            "error": exc.msg if isinstance(exc, SyntaxError) else str(exc),
+            "error_line": getattr(exc, "lineno", None),
         }
-    except SecurityViolation as exc:
-        return {
-            "ok": False,
-            "passed_count": 0,
-            "total_count": len(problem["test_cases"]),
-            "test_results": [],
-            "minimal_counterexample": None,
-            "diagnosis": {
-                "bug_type": "SECURITY_VIOLATION",
-                "diagnosis_title": "安全沙箱拦截",
-                "diagnosis_summary": str(exc),
-                "suspect_line": 1,
-                "confidence": 1.0,
-                "hints": {
-                    "level_1": "沙箱仅允许使用基础算法与数据结构操作。",
-                    "level_2": str(exc),
-                    "level_3": "请移除受限模块或系统函数调用。",
-                },
-            },
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
-        }
+        return {"ok": True, "trace": trace, "report": report(trace, [])}
 
-    test_results: List[Dict[str, Any]] = []
-    for tc in problem["test_cases"]:
-        test_results.append(_run_single_test(code, problem, tc))
+    sample = PROBLEMS.get(sample_problem_id) if not problem and isinstance(sample_problem_id, str) else None
+    if sample and any(matches_sample(node, sample) for node in tree.body):
+        return analyze_submission(code, sample['id'], review_input=review_input, previous_transfer_inputs=previous_transfer_inputs)
 
-    failing = [tr for tr in test_results if not tr["passed"]]
-    failing.sort(key=lambda item: _input_complexity_key(item["input"]))
-    minimal_counterexample = failing[0] if failing else None
+    structure_id = hashlib.sha256(ast.dump(tree).encode()).hexdigest()
+    if problem:
+        entry_name = problem["function_name"]
+    else:
+        explicit_config = isinstance(input_value, dict) and "$run" in input_value
+        if not explicit_config and not entry_point.strip() and not custom_cases and has_main_guard(tree):
+            script_mode = True
+            input_value = {"$run": {"mode": "script"}}
+            notes.append("已识别 __main__ 入口，按脚本默认参数运行。")
+        entry_name = None if script_mode else get_entry(tree, entry_point.strip())
+    workspace = None if problem else {"function_name": entry_name, "visualizer": "variables"}
+    if problem:
+        reference_code = problem["reference_code"]
+    elif reference_code:
+        if not isinstance(reference_code, str) or len(reference_code) > 18000:
+            raise ValueError("参考实现须为 Python 代码，长度不超过 18,000 字符。")
+        try:
+            validate_code_safety(reference_code)
+            if not script_mode:
+                get_entry(ast.parse(reference_code), entry_name)
+        except (SyntaxError, SecurityViolation, ValueError) as exc:
+            raise ValueError("参考实现无法使用：" + str(exc)) from exc
 
-    diagnosis = _classify_cognitive_bug(code, problem, test_results, minimal_counterexample)
-    passed_count = sum(1 for tr in test_results if tr["passed"])
+    def execute(value, reference=False, detailed=False):
+        return trace_execution(
+            reference_code if reference else code, problem_id, value,
+            workspace=workspace, collect_steps=detailed,
+        )
+
+    trace = execute(input_value, detailed=True)
+    if trace.get("error_type") in ("MISSING_FUNCTION", "RUNTIME_ERROR") and not trace["steps"]:
+        return {"ok": True, "trace": trace, "report": report(trace, []), "entry_point": entry_name}
+
+    cases = [{"input": t["input"], "expected": t["expected"], "source": "builtin"}
+             for t in problem["test_cases"]] if problem else []
+    cases.extend(custom_cases)
+    selected_key = case_key(input_value)
+    oracle_cache = {}
+    def reference_case(value, source="generated"):
+        key = case_key(value)
+        if key not in oracle_cache:
+            oracle_cache[key] = execute(value, reference=True)
+        oracle = oracle_cache[key]
+        if oracle["ok"]:
+            return {"input": value, "expected": oracle["return_value"], "source": source}
+
+    review = None
+    if review_input is not None:
+        review_key = case_key(review_input)
+        review = next((case for case in cases if case["source"] == "builtin"
+                       and case_key(case["input"]) == review_key), None)
+        if review is None:
+            review = reference_case(review_input, "reduced")
+            if review:
+                cases.insert(0, review)
+
+    if reference_code:
+        known = {case_key(case["input"]) for case in cases}
+        generated = 0
+        for candidate in generated_inputs(problem, input_value):
+            if case_key(candidate) in known:
+                continue
+            found = reference_case(candidate)
+            if found:
+                cases.append(found)
+                known.add(case_key(candidate))
+                generated += 1
+            if generated >= MAX_GENERATED_CASES or len(cases) >= MAX_CASES:
+                break
+        if not problem and oracle_cache and not any(item["ok"] for item in oracle_cache.values()):
+            notes.append("参考实现在候选输入上未得到返回值，请检查参考实现的参数和代码。")
+
+    observed = {selected_key: trace}
+    tests = []
+    reviewed = None
+    for case in cases:
+        key = case_key(case["input"])
+        if key not in observed:
+            observed[key] = execute(case["input"])
+        tests.append(result_for(case, observed[key], problem))
+        if case is review:
+            reviewed = tests[-1]
+
+    failure = min((t for t in tests if not t["passed"]), key=lambda t: input_size(t["input"]), default=None)
+    if failure and reference_code and failure["source"] != "user":
+        for candidate in list(shrink_inputs(problem, failure["input"]))[:MAX_SHRINK_TRIALS]:
+            case = reference_case(candidate, "reduced")
+            if case:
+                reduced = result_for(case, execute(candidate), problem)
+                if not reduced["passed"] and input_size(candidate) < input_size(failure["input"]):
+                    failure = reduced
+
+    failure_trace = None
+    comparison = None
+    cause = None
+    if failure:
+        failure_trace = trace if case_key(failure["input"]) == selected_key else execute(failure["input"], detailed=True)
+        passing = min((test for test in tests if test["passed"]),
+                      key=lambda t: abs(input_size(t["input"]) - input_size(failure["input"])), default=None)
+        if failure_trace["ok"] and passing:
+            comparison = trace if case_key(passing["input"]) == selected_key else execute(passing["input"], detailed=True)
+        if reference_code and not script_mode:
+            cause = accepted_edit(
+                code, reference_code, failure, tests, problem,
+                lambda candidate, value: trace_execution(
+                    candidate, problem_id, value, workspace=workspace, collect_steps=False,
+                ),
+            )
+
+    transfer = None
+    if trace['ok'] and not failure and not script_mode:
+        previous = {case_key(value) for value in previous_transfer_inputs[:8] if isinstance(value, (dict, list))} \
+            if isinstance(previous_transfer_inputs, list) else set()
+        if problem:
+            transfer = select_transfer(problem, tests, input_value, previous)
+        elif reference_code:
+            transfer = select_custom_transfer(tests, input_value, reference_case, previous)
 
     return {
-        "ok": True,
-        "problem_id": problem_id,
-        "passed_count": passed_count,
-        "total_count": len(test_results),
-        "all_passed": passed_count == len(test_results),
-        "test_results": test_results,
-        "minimal_counterexample": minimal_counterexample,
-        "diagnosis": diagnosis,
-        "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        "ok": True, "trace": trace, "failure_trace": failure_trace,
+        "entry_point": entry_name, "report": report(trace, tests, failure, failure_trace, comparison, cause, reviewed, transfer),
     }
+
+
+def diagnose_submission(code, problem_id):
+    """Preserve the existing benchmark and /diagnose entry point."""
+    try:
+        response = analyze_submission(code, problem_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return response["report"]
 
 
 if __name__ == "__main__":
     payload = json.loads(sys.stdin.read() or "{}")
-    res = diagnose_submission(
-        code=payload.get("code", ""),
-        problem_id=payload.get("problem_id", "binary_search"),
-    )
-    print(json.dumps(res, ensure_ascii=False))
+    if payload.get("analyze"):
+        try:
+            result = analyze_submission(payload.get("code", ""), payload.get("problem_id", "custom"),
+                                        payload.get("input"), payload.get("tests"), payload.get("entry_point", ""),
+                                        payload.get("reference_code", ""), payload.get("review_input"), payload.get("sample_problem_id"),
+                                        payload.get("previous_transfer_inputs"))
+        except (ValueError, RecursionError) as exc:
+            result = {"ok": False, "error": str(exc)}
+    else:
+        result = diagnose_submission(payload.get("code", ""), payload.get("problem_id", "binary_search"))
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))

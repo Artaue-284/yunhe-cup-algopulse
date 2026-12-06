@@ -1,158 +1,126 @@
-import React from 'react';
-import {
-  AlertTriangle,
-  ChevronLeft,
-  ChevronRight,
-  Pause,
-  Play,
-  SkipBack,
-  SkipForward,
-  Sparkles,
-} from 'lucide-react';
-import type { Problem, TraceResult, TraceStep } from '../types';
+import { useEffect } from 'react';
+import { ChevronLeft, ChevronRight, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
+import type { TraceResult } from '../types';
 import { ArrayVisualizer } from './visualizers/ArrayVisualizer';
 import { LinkedListVisualizer } from './visualizers/LinkedListVisualizer';
 import { RecursionTreeVisualizer } from './visualizers/RecursionTreeVisualizer';
 import { BinaryTreeVisualizer } from './visualizers/BinaryTreeVisualizer';
 import { VariableWatch } from './VariableWatch';
+import { ProgramTrace } from './ProgramTrace';
+import { presentInput, scriptInput } from './runPresentation';
 
 interface Props {
-  problem: Problem | null;
   traceResult: TraceResult | null;
   currentStepIndex: number;
   onChangeStep: (idx: number) => void;
-  isPlaying: boolean;
-  onTogglePlay: () => void;
-  playbackSpeed: number;
-  onChangeSpeed: (speed: number) => void;
+  showingFailure: boolean;
+  canShowFailure: boolean;
+  canShowMain: boolean;
+  onSelectTrace: (failure: boolean) => void;
+  playing: boolean;
+  onPlaying: (playing: boolean) => void;
+  speed: number;
+  onSpeed: (speed: number) => void;
+  onPinFailure?: () => void;
+  pinnedStep?: number;
 }
 
-export const ExecutionStage: React.FC<Props> = ({
-  problem,
-  traceResult,
-  currentStepIndex,
-  onChangeStep,
-  isPlaying,
-  onTogglePlay,
-  playbackSpeed,
-  onChangeSpeed,
-}) => {
-  const steps = traceResult?.steps || [];
-  const step: TraceStep | null = steps[currentStepIndex] || null;
+export function ExecutionStage({
+  traceResult, currentStepIndex, onChangeStep, showingFailure, canShowFailure, canShowMain, onSelectTrace,
+  playing, onPlaying, speed, onSpeed, onPinFailure, pinnedStep,
+}: Props) {
+  const steps = traceResult?.steps ?? [];
+  const step = steps[currentStepIndex] ?? null;
   const total = steps.length;
-  const visType = traceResult?.visualizer || problem?.visualizer || 'array';
+  const last = Math.max(0, total - 1);
+  const type = traceResult?.visualizer ?? 'variables';
+  const script = scriptInput(traceResult?.input);
+
+  useEffect(() => {
+    if (!playing || currentStepIndex >= last) {
+      if (playing) onPlaying(false);
+      return;
+    }
+    let next = currentStepIndex + 1;
+    if (script) {
+      const state = JSON.stringify(step?.state);
+      const meaningful = steps.findIndex((candidate, index) => index > currentStepIndex && (
+        candidate.stdout !== step?.stdout || candidate.input_count !== step?.input_count
+        || JSON.stringify(candidate.state) !== state
+      ));
+      next = meaningful === -1 ? last : meaningful;
+    }
+    const timer = window.setTimeout(() => onChangeStep(next), 520 / speed);
+    return () => window.clearTimeout(timer);
+  }, [currentStepIndex, last, onChangeStep, onPlaying, playing, script, speed, step, steps]);
+
+  function seek(index: number) {
+    onPlaying(false);
+    onChangeStep(index);
+  }
 
   return (
-    <section className="flex h-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0F172A]/85 shadow-xl">
-      {/* Top Bar: Step narration & Playback Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/70 px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-cyan-400" />
-          <span className="text-xs font-semibold text-white">执行轨迹动画舞台</span>
-          {traceResult?.latency_ms !== undefined && (
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              {traceResult.latency_ms} ms
-            </span>
-          )}
+    <div className="trace-body">
+      <div className="trace-caption">
+        <div>
+          <h3>{showingFailure ? '失败用例轨迹' : '本次输入轨迹'}</h3>
+          {traceResult?.input && (script ? <span className="muted">逐步查看数据和输出</span>
+            : <code>{presentInput(traceResult.input)}</code>)}
         </div>
-
-        {/* Cinema Controls */}
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => onChangeStep(0)}
-            disabled={total === 0}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30"
-            title="回到第 1 步"
-          >
-            <SkipBack className="h-3.5 w-3.5" />
+        {canShowFailure && canShowMain && (
+          <button className="text-action" onClick={() => onSelectTrace(!showingFailure)}>
+            {showingFailure ? '切回运行参数' : '切换到失败用例'}
           </button>
-          <button
-            onClick={() => onChangeStep(Math.max(0, currentStepIndex - 1))}
-            disabled={total === 0 || currentStepIndex <= 0}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30"
-            title="上一步"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
-          <button
-            onClick={onTogglePlay}
-            disabled={total === 0}
-            className="flex items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/30 disabled:opacity-30"
-          >
-            {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            <span>{isPlaying ? '暂停' : '播放'}</span>
-          </button>
-          <button
-            onClick={() => onChangeStep(Math.min(total - 1, currentStepIndex + 1))}
-            disabled={total === 0 || currentStepIndex >= total - 1}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30"
-            title="下一步"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => onChangeStep(Math.max(0, total - 1))}
-            disabled={total === 0}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30"
-            title="跳到最后一步"
-          >
-            <SkipForward className="h-3.5 w-3.5" />
-          </button>
-
-          <select
-            value={playbackSpeed}
-            onChange={(e) => onChangeSpeed(Number(e.target.value))}
-            className="ml-1 rounded border border-white/10 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300 outline-none"
-          >
-            <option value={900}>0.5x</option>
-            <option value={500}>1.0x</option>
-            <option value={220}>2.0x</option>
-          </select>
-        </div>
-      </div>
-
-      {/* Scrubber & Narration */}
-      <div className="border-b border-white/10 bg-slate-950/50 px-4 py-2">
-        <div className="mb-1.5 flex items-center gap-3">
-          <input
-            type="range"
-            min={0}
-            max={Math.max(0, total - 1)}
-            value={currentStepIndex}
-            disabled={total === 0}
-            onChange={(e) => onChangeStep(Number(e.target.value))}
-            className="h-1.5 flex-1 cursor-pointer accent-cyan-400"
-          />
-          <span className="font-mono text-[11px] text-slate-400">
-            {total > 0 ? `${currentStepIndex + 1} / ${total}` : '0 / 0'}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-cyan-200">
-            {step ? step.explanation : '点击左下角「运行并诊断」，观看代码每一步的真实状态变化'}
-          </span>
-          {traceResult?.error && (
-            <span className="flex shrink-0 items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-300">
-              <AlertTriangle className="h-3 w-3" />
-              {traceResult.error}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Main Visualizer Canvas */}
-      <div className="relative flex-1 overflow-auto bg-[radial-gradient(circle_at_top,rgba(34,211,238,0.06),transparent_65%)]">
-        {visType === 'array' && (
-          <ArrayVisualizer step={step} defaultInput={traceResult?.input || problem?.default_input} />
         )}
-        {visType === 'linked_list' && <LinkedListVisualizer step={step} />}
-        {visType === 'recursion_tree' && <RecursionTreeVisualizer step={step} />}
-        {visType === 'binary_tree' && <BinaryTreeVisualizer step={step} />}
       </div>
-
-      {/* Variable & Call Stack Inspector */}
-      <VariableWatch step={step} />
-    </section>
+      <div className="playback" role="group" aria-label="动画播放控制">
+        <div className="playback-buttons">
+          <button className="icon-button" title="第一步" aria-label="第一步" disabled={currentStepIndex <= 0}
+            onClick={() => seek(0)}><SkipBack size={16} /></button>
+          <button className="icon-button" title="上一步" aria-label="上一步" disabled={currentStepIndex <= 0}
+            onClick={() => seek(currentStepIndex - 1)}><ChevronLeft size={17} /></button>
+          <button className="quiet-button playback-toggle" aria-label={playing ? '暂停' : '播放'}
+            disabled={total < 2} onClick={() => {
+              if (!playing && currentStepIndex >= last) onChangeStep(0);
+              onPlaying(!playing);
+            }}>{playing ? <Pause size={15} /> : <Play size={15} />} {playing ? '暂停' : '播放'}</button>
+          <button className="icon-button" title="下一步" aria-label="下一步" disabled={currentStepIndex >= last}
+            onClick={() => seek(currentStepIndex + 1)}><ChevronRight size={17} /></button>
+          <button className="icon-button" title="最后一步" aria-label="最后一步" disabled={currentStepIndex >= last}
+            onClick={() => seek(last)}><SkipForward size={16} /></button>
+        </div>
+        <select aria-label="播放速度" value={speed} onChange={(event) => onSpeed(Number(event.target.value))}>
+          {[0.5, 1, 1.5, 2].map((value) => <option key={value} value={value}>{value.toFixed(1)}×</option>)}
+        </select>
+        <div className="playback-progress">
+          <input type="range" aria-label="执行步骤" min={0} max={last} value={currentStepIndex}
+            disabled={total < 2} onChange={(event) => seek(Number(event.target.value))} />
+          <output>{total ? currentStepIndex + 1 : 0} / {total}</output>
+        </div>
+      </div>
+      {step && <div className="trace-note">
+        {step.explanation.replace(/\x60/g, '')}
+        {onPinFailure && <button className="text-action pin-evidence" disabled={step.step === pinnedStep} onClick={() => {
+          onPlaying(false);
+          onPinFailure();
+        }}>{step.step === pinnedStep ? '已记为线索' : '将此帧记为线索'}</button>}
+      </div>}
+      {traceResult?.error && <p className="error-text">{traceResult.error}</p>}
+      {step && type !== 'variables' && (
+        <div className="viz-space">
+          {type === 'array' && <ArrayVisualizer step={step}
+            defaultInput={Array.isArray(traceResult?.input) ? undefined : traceResult?.input} />}
+          {type === 'linked_list' && <LinkedListVisualizer step={step} />}
+          {type === 'recursion_tree' && <RecursionTreeVisualizer step={step} />}
+          {type === 'binary_tree' && <BinaryTreeVisualizer step={step} />}
+        </div>
+      )}
+      {step && type === 'variables' ? (
+        <>
+          <ProgramTrace step={step} previous={steps[currentStepIndex - 1]} script={script} />
+          <details className="result-details"><summary>调用栈与变量详情</summary><VariableWatch step={step} /></details>
+        </>
+      ) : <VariableWatch step={step} />}
+    </div>
   );
-};
+}

@@ -12,29 +12,22 @@ router.get('/health', (req, res) => {
 router.get('/problems', async (req, res) => {
   try {
     const data = await runPythonScript('problems.py', {});
-    // problems.py doesn't print on __main__, so let's invoke python inline via helper or add list mode
     res.json({ ok: true, problems: data });
-  } catch {
-    // Fallback: call python -c to dump list_problems_summary
-    const { spawn } = require('child_process');
-    const path = require('path');
-    const tracerDir = path.resolve(__dirname, '../../tracer');
-    const child = spawn(
-      'python3',
-      ['-c', 'import json; from problems import list_problems_summary; print(json.dumps(list_problems_summary(), ensure_ascii=False))'],
-      { cwd: tracerDir }
-    );
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d) => (out += d.toString()));
-    child.stderr.on('data', (d) => (err += d.toString()));
-    child.on('close', (code) => {
-      if (code === 0 && out.trim()) {
-        res.json({ ok: true, problems: JSON.parse(out.trim()) });
-      } else {
-        res.status(500).json({ ok: false, error: err || 'Failed to load problems' });
-      }
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+router.post('/analyze', async (req, res) => {
+  const { code, problemId, input, tests, entryPoint, referenceCode, reviewInput, sampleProblemId, previousTransferInputs } = req.body || {};
+  try {
+    const result = await runPythonScript('ast_analyzer.py', {
+      analyze: true, code, problem_id: problemId, input, tests, entry_point: entryPoint, reference_code: referenceCode,
+      review_input: reviewInput, sample_problem_id: sampleProblemId, previous_transfer_inputs: previousTransferInputs,
     });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: '分析未完成，请缩小输入后重试。' });
   }
 });
 

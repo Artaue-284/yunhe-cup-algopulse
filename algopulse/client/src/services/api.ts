@@ -1,74 +1,64 @@
 import type {
-  CognitiveDiagnosis,
-  DiagnoseResult,
-  LlmConfig,
-  Problem,
-  TelemetryReport,
-  TelemetryState,
-  TestCaseResult,
-  TraceResult,
+  Analysis, CognitiveDiagnosis, Evidence, JsonInput, LlmConfig, Problem, SubmittedCase, TestCaseResult,
 } from '../types';
 
-async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const resp = await fetch(url, {
+async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
-  const data = await resp.json();
-  if (!resp.ok && !data) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '请求暂时无法完成。');
   return data as T;
 }
 
-export async function fetchProblems(): Promise<Problem[]> {
-  const resp = await fetch('/api/problems');
-  const data = await resp.json();
-  if (!data.ok) {
+export async function fetchProblems(signal?: AbortSignal): Promise<Problem[]> {
+  const response = await fetch('/api/problems', { signal });
+  const data = await response.json();
+  if (!response.ok || !data.ok || !Array.isArray(data.problems)) {
     throw new Error(data.error || '加载题库失败');
   }
   return data.problems;
 }
 
-export async function runTrace(
-  code: string,
-  problemId: string,
-  customInput?: Record<string, unknown> | null
-): Promise<TraceResult> {
-  return postJson<TraceResult>('/api/trace', { code, problemId, customInput });
+export async function analyzeRun(payload: {
+  code: string;
+  problemId: string;
+  input: JsonInput;
+  tests: SubmittedCase[];
+  entryPoint: string;
+  referenceCode?: string;
+  reviewInput?: JsonInput;
+  sampleProblemId?: string;
+  previousTransferInputs?: JsonInput[];
+}, signal?: AbortSignal): Promise<Analysis> {
+  const result = await postJson<Analysis>('/api/analyze', payload, signal);
+  if (!result.ok) throw new Error(result.error || '无法运行这组输入。');
+  return result;
 }
 
-export async function runDiagnose(code: string, problemId: string): Promise<DiagnoseResult> {
-  return postJson<DiagnoseResult>('/api/diagnose', { code, problemId });
-}
-
-export async function askSocraticTutor(payload: {
-  problem: Problem;
+export function askSocraticTutor(payload: {
+  problem: Partial<Pick<Problem, 'title' | 'function_name'>>;
   code: string;
   diagnosis: CognitiveDiagnosis;
   counterexample: TestCaseResult | null;
   hintLevel: number;
   chatHistory: { role: 'user' | 'assistant'; content: string }[];
   userMessage: string;
+  observation?: Evidence;
   llmConfig: LlmConfig;
-}): Promise<{
+}, signal?: AbortSignal): Promise<{
   ok: boolean;
   reply: string;
   mode: 'live_llm' | 'local_socratic';
   guardrailTriggered?: boolean;
 }> {
-  return postJson('/api/tutor', payload);
+  return postJson('/api/tutor', payload, signal);
 }
 
-export async function fetchTelemetryReport(
-  telemetry: TelemetryState,
-  diagnosisHistory: CognitiveDiagnosis[]
-): Promise<{ ok: boolean; report: TelemetryReport }> {
-  return postJson('/api/telemetry', { telemetry, diagnosisHistory });
-}
-
-export async function testLlmConnection(llmConfig: LlmConfig): Promise<{
+export function testLlmConnection(llmConfig: LlmConfig): Promise<{
   ok: boolean;
   message?: string;
   error?: string;

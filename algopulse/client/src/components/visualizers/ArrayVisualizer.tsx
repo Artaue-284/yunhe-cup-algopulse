@@ -38,7 +38,7 @@ export const ArrayVisualizer: React.FC<Props> = ({ step, defaultInput }) => {
     }
   }
 
-  const maxAbs = Math.max(1, ...arr.map((n) => Math.abs(n)));
+  const maxAbs = arr.reduce((largest, value) => Math.max(largest, Math.abs(value)), 1);
 
   if (arr.length === 0) {
     return (
@@ -49,7 +49,7 @@ export const ArrayVisualizer: React.FC<Props> = ({ step, defaultInput }) => {
   }
 
   return (
-    <div className="flex h-full flex-col justify-between px-4 py-3">
+    <div className="flex flex-col gap-1 px-4 py-3">
       <div className="flex items-center justify-between text-xs text-slate-400">
         <span>数组长度: {arr.length}</span>
         {target !== undefined && (
@@ -59,50 +59,46 @@ export const ArrayVisualizer: React.FC<Props> = ({ step, defaultInput }) => {
         )}
       </div>
 
-      <div className="my-auto flex items-end justify-center gap-3 pt-8 pb-6">
-        {arr.map((val, idx) => {
-          const ptrs = activePointersByIndex[idx] || [];
-          const isHighlighted = ptrs.length > 0;
-          const isMidOrTarget = ptrs.includes('mid') || (target !== undefined && val === target);
-          const heightPx = Math.max(36, Math.round((Math.abs(val) / maxAbs) * 145));
+      <div role="region" aria-label="数组执行视图" tabIndex={0} className="overflow-x-auto overflow-y-hidden">
+        <div className="flex min-w-max items-end justify-center gap-3 pt-3 pb-1">
+          {arr.map((val, idx) => {
+            const ptrs = activePointersByIndex[idx] || [];
+            const isHighlighted = ptrs.length > 0;
+            const isMidOrTarget = ptrs.includes('mid') || (target !== undefined && val === target);
+            const heightPx = Math.max(36, Math.round((Math.abs(val) / maxAbs) * 122));
 
-          return (
-            <div key={idx} className="flex flex-col items-center gap-1.5" style={{ minWidth: '42px' }}>
-              {/* Bar */}
-              <div className="relative flex h-40 items-end justify-center">
-                <div
-                  className={`flex w-10 items-start justify-center rounded-t-lg border pt-1.5 text-xs font-semibold transition-all duration-300 ${
-                    isMidOrTarget
-                      ? 'border-emerald-400 bg-gradient-to-t from-emerald-600/40 to-emerald-400/30 text-emerald-200 shadow-[0_0_20px_rgba(52,211,153,0.3)]'
-                      : isHighlighted
-                      ? 'border-cyan-400 bg-gradient-to-t from-cyan-600/40 to-cyan-400/25 text-cyan-100 shadow-[0_0_16px_rgba(34,211,238,0.25)]'
-                      : 'border-slate-700 bg-slate-800/80 text-slate-200'
-                  }`}
-                  style={{ height: `${heightPx}px` }}
-                >
-                  {val}
+            return (
+              <div key={idx} className="flex flex-col items-center gap-1.5" style={{ minWidth: '42px' }}>
+                {/* Bar */}
+                <div className="relative flex h-32 items-end justify-center">
+                  <div
+                    className={`array-bar flex w-10 items-start justify-center rounded-t-lg border pt-1.5 text-xs font-semibold transition-all duration-300 ${isMidOrTarget ? 'focus' : isHighlighted ? 'active' : ''}`}
+                    style={{ height: `${heightPx}px` }}
+                  >
+                    {val}
+                  </div>
+                </div>
+
+                {/* Index */}
+                <span className="font-mono text-[11px] text-slate-500">[{idx}]</span>
+
+                {/* Pointer Badges */}
+                <div className="flex min-h-[24px] flex-wrap justify-center gap-1">
+                  {ptrs.map((p) => (
+                    <span
+                      key={p}
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        POINTER_COLORS[p] || 'border-slate-600 bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {p}
+                    </span>
+                  ))}
                 </div>
               </div>
-
-              {/* Index */}
-              <span className="font-mono text-[11px] text-slate-500">[{idx}]</span>
-
-              {/* Pointer Badges */}
-              <div className="flex min-h-[24px] flex-wrap justify-center gap-1">
-                {ptrs.map((p) => (
-                  <span
-                    key={p}
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                      POINTER_COLORS[p] || 'border-slate-600 bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {p}
-                  </span>
-                ))}
-              </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
     </div>
   );
